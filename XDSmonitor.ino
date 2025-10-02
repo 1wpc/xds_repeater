@@ -3,17 +3,27 @@
 #include <BLEUtils.h>
 #include <BLEClient.h>
 #include <BLEScan.h>
+#include <BLEServer.h>
+#include <BLE2902.h>
 
 // The remote service we wish to connect to.
 static BLEUUID serviceUUID((uint16_t)0x1828);  // Cycling Power Service
 // The characteristic of the remote service we are interested in.
 static BLEUUID charUUID((uint16_t)0x2A63);     // Cycling Power Measurement
 
+// BLE Client variables
 static boolean doConnect = false;
 static boolean connected = false;
 static boolean doScan = false;
 static BLERemoteCharacteristic* pRemoteCharacteristic;
 static BLEAdvertisedDevice* myDevice;
+
+// BLE Server variables
+static BLEServer* pServer = nullptr;
+static BLEService* pService = nullptr;
+static BLECharacteristic* pCharacteristic = nullptr;
+static bool deviceConnected = false;
+static bool oldDeviceConnected = false;
 
 // ---- 功率数据 ----
 int totalPower = 0;
@@ -49,6 +59,13 @@ static void notifyCallback(
     // 输出到串口
     Serial.printf("Total: %d W, Left: %d W, Right: %d W, Angle: %d deg, Cadence: %d rpm, Error: %d\n", 
                   totalPower, leftPower, rightPower, angle, cadence, errorCode);
+    
+    // 转发数据到BLE Server（如果有设备连接）
+    if (deviceConnected && pCharacteristic != nullptr) {
+      pCharacteristic->setValue(data, length);
+      pCharacteristic->notify();
+      Serial.println("Data forwarded to BLE Server");
+    }
   }
 }
 
@@ -63,6 +80,53 @@ class MyClientCallback : public BLEClientCallbacks {
     Serial.println("Disconnected, will retry...");
   }
 };
+
+// ---- 服务端回调 ----
+class MyServerCallbacks: public BLEServerCallbacks {
+    void onConnect(BLEServer* pServer) {
+      deviceConnected = true;
+      Serial.println("BLE Server: Device connected");
+    };
+
+    void onDisconnect(BLEServer* pServer) {
+      deviceConnected = false;
+      Serial.println("BLE Server: Device disconnected");
+    }
+};
+
+// ---- BLE Server 初始化 ----
+void initBLEServer() {
+  // Create the BLE Server
+  pServer = BLEDevice::createServer();
+  pServer->setCallbacks(new MyServerCallbacks());
+
+  // Create the BLE Service
+  pService = pServer->createService(serviceUUID);
+
+  // Create a BLE Characteristic
+  pCharacteristic = pService->createCharacteristic(
+                      charUUID,
+                      BLECharacteristic::PROPERTY_READ   |
+                      BLECharacteristic::PROPERTY_WRITE  |
+                      BLECharacteristic::PROPERTY_NOTIFY |
+                      BLECharacteristic::PROPERTY_INDICATE
+                    );
+
+  // Create a BLE Descriptor for notifications
+  pCharacteristic->addDescriptor(new BLE2902());
+
+  // Start the service
+  pService->start();
+
+  // Start advertising
+  BLEAdvertising *pAdvertising = BLEDevice::getAdvertising();
+  pAdvertising->addServiceUUID(serviceUUID);
+  pAdvertising->setScanResponse(false);
+  pAdvertising->setMinPreferred(0x0);  // set value to 0x00 to not advertise this parameter
+  BLEDevice::startAdvertising();
+  
+  Serial.println("BLE Server initialized and advertising started");
+}
 
 bool connectToServer() {
   Serial.print("Forming a connection to ");
@@ -162,19 +226,24 @@ class MyAdvertisedDeviceCallbacks: public BLEAdvertisedDeviceCallbacks {
 
 void setup() {
   Serial.begin(115200);
-  Serial.println("Starting Arduino BLE Client application...");
+  Serial.println("Starting Arduino BLE Dual Role application...");
 
-  BLEDevice::init("");
+  // Initialize BLE with device name
+  BLEDevice::init("XDS Power Bridge");
+
+  // Initialize BLE Server first
+  initBLEServer();
 
   // Retrieve a Scanner and set the callback we want to use to be informed when we
-  // have detected a new device.  Specify that we want active scanning and start the
-  // scan to run for 5 seconds.
+  // have detected a new device. Specify that we want active scanning and start
+  // continuous scanning until we find the target device.
   BLEScan* pBLEScan = BLEDevice::getScan();
   pBLEScan->setAdvertisedDeviceCallbacks(new MyAdvertisedDeviceCallbacks());
   pBLEScan->setInterval(1349);
   pBLEScan->setWindow(449);
   pBLEScan->setActiveScan(true);
-  pBLEScan->start(5, false);
+  pBLEScan->start(0, false);  // 0 = continuous scanning until stopped
+  Serial.println("Started continuous BLE scanning for XDS power meter...");
 }
 
 // This is the Arduino main loop function.
@@ -187,7 +256,8 @@ void loop() {
     if (connectToServer()) {
       Serial.println("We are now connected to the BLE Server.");
     } else {
-      Serial.println("We have failed to connect to the server; there is nothing more we will do.");
+      Serial.println("We have failed to connect to the server; restarting scan...");
+      doScan = true;  // Enable scanning again after connection failure
     }
     doConnect = false;
   }
@@ -197,7 +267,22 @@ void loop() {
   if (connected) {
     // Connected and waiting for data
   } else if (doScan) {
-    BLEDevice::getScan()->start(0);  // this is just example to start scan after disconnect, most likely there is better way to do it in arduino
+    // Restart continuous scanning after disconnect
+    BLEDevice::getScan()->start(0);  // 0 = continuous scanning
+    Serial.println("Restarting continuous BLE scanning for XDS power meter...");
+  }
+
+  // Handle BLE Server disconnection
+  if (!deviceConnected && oldDeviceConnected) {
+    delay(500); // give the bluetooth stack the chance to get things ready
+    pServer->startAdvertising(); // restart advertising
+    Serial.println("BLE Server: Start advertising");
+    oldDeviceConnected = deviceConnected;
+  }
+  // Handle BLE Server connection
+  if (deviceConnected && !oldDeviceConnected) {
+    // do stuff here on connecting
+    oldDeviceConnected = deviceConnected;
   }
 
   delay(1000); // Delay a second between loops.
